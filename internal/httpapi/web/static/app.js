@@ -165,6 +165,7 @@ async function loadAll() {
     renderPHP();
     renderProjects();
     loadProcesses();
+    startProcessesPolling();
   } catch (e) {
     toast('Gagal memuat data: ' + e.message, false);
   }
@@ -829,11 +830,36 @@ function renderRunProjects() {
   }
 }
 
+// The process table is live state (running/backoff/restarts change
+// over time), so it is re-read every 5 s (see startProcessesPolling
+// below). Two guards keep the poll from disturbing the user: the
+// run-project dropdown is rebuilt only when the project list
+// changed, and the rows are re-rendered only when the payload
+// changed — otherwise a rebuild could yank a button out from under
+// the cursor mid-click. Without the poll, a status read right after
+// Start showed the initial "idle" and never corrected itself until
+// a full page refresh (issue #6 follow-up).
+let lastProcessesJSON = '';
+let lastRunProjectsKey = '';
+let processesTimer = null;
+
+function startProcessesPolling() {
+  if (processesTimer !== null) return;
+  processesTimer = setInterval(loadProcesses, 5000);
+}
+
 async function loadProcesses() {
-  renderRunProjects();
+  const projectsKey = (registry.projects || []).map((p) => p.name).join(',');
+  if (projectsKey !== lastRunProjectsKey) {
+    lastRunProjectsKey = projectsKey;
+    renderRunProjects();
+  }
   const tbody = $('process-table').querySelector('tbody');
   try {
     const data = await api('GET', '/api/v1/processes');
+    const payload = JSON.stringify(data.processes || []);
+    if (payload === lastProcessesJSON) return; // unchanged — leave the rows alone
+    lastProcessesJSON = payload;
     tbody.innerHTML = '';
     if (!data.processes.length) {
       const tr = el('tr');
@@ -875,6 +901,7 @@ async function loadProcesses() {
       tbody.appendChild(tr);
     }
   } catch (e) {
+    lastProcessesJSON = ''; // force a re-render on the next successful read
     tbody.innerHTML = '';
     const tr = el('tr');
     const td = el('td', 'Gagal memuat proses: ' + e.message, 'fail');

@@ -32,14 +32,18 @@ func (h *fakeHandle) Kill() error {
 }
 
 type fakeStarter struct {
-	mu      sync.Mutex
-	starts  []ProcessSpec
-	handles []*fakeHandle
-	defCode int
-	block   bool
+	mu         sync.Mutex
+	starts     []ProcessSpec
+	handles    []*fakeHandle
+	defCode    int
+	block      bool
+	startDelay time.Duration // artificial slowness in Start, to prove StartProcess waits for the first attempt
 }
 
 func (f *fakeStarter) Start(spec ProcessSpec) (ProcessHandle, error) {
+	if f.startDelay > 0 {
+		time.Sleep(f.startDelay)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.starts = append(f.starts, spec)
@@ -174,7 +178,7 @@ func TestSupervisorCleanExitAndStop(t *testing.T) {
 // invisible in the panel log when running as a service (a fatal
 // error goes to stderr, which the SCM discards).
 func TestSupervisorStopThenStart(t *testing.T) {
-	starter := &fakeStarter{block: true}
+	starter := &fakeStarter{block: true, startDelay: 200 * time.Millisecond}
 	sup := supervisorRig(t, starter, &fakeOneShot{}, SupervisorConfig{MaxAttempts: 3})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -191,7 +195,12 @@ func TestSupervisorStopThenStart(t *testing.T) {
 	if err := sup.StartProcess("web-app", "queue"); err != nil {
 		t.Fatalf("StartProcess after stop: %v", err)
 	}
-	waitStatus(t, sup, StateRunning)
+	// StartProcess must only return once the first attempt has
+	// settled, so the status is ALREADY "running" — the dashboard
+	// reload right after the click must not show a stale "idle".
+	// The 200 ms startDelay makes this deterministic: without the
+	// wait, the read below would still see "idle".
+	assertQueueState(t, sup, StateRunning)
 	if starter.count() != 2 {
 		t.Errorf("starts = %d, want 2 (autostart + restart)", starter.count())
 	}
@@ -199,10 +208,29 @@ func TestSupervisorStopThenStart(t *testing.T) {
 	if err := sup.RestartProcess("web-app", "queue"); err != nil {
 		t.Fatalf("RestartProcess: %v", err)
 	}
-	waitStatus(t, sup, StateRunning)
+	assertQueueState(t, sup, StateRunning)
 	if starter.count() != 3 {
 		t.Errorf("starts = %d, want 3", starter.count())
 	}
+}
+
+// assertQueueState reads the queue status once, with no waiting:
+// the caller has already established the state it expects.
+func assertQueueState(t *testing.T, sup *Supervisor, want ProcessState) {
+	t.Helper()
+	sts, err := sup.Statuses()
+	if err != nil {
+		t.Fatalf("Statuses: %v", err)
+	}
+	for _, st := range sts {
+		if st.Name == "queue" {
+			if st.State != want {
+				t.Errorf("queue state = %q, want %q (statuses=%+v)", st.State, want, sts)
+			}
+			return
+		}
+	}
+	t.Errorf("queue not found in statuses=%+v", sts)
 }
 
 func TestSchedulerTickAndRunOnce(t *testing.T) {

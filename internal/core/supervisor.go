@@ -88,6 +88,20 @@ type managedProc struct {
 	done    chan struct{}
 	handle  ProcessHandle
 	status  ProcessStatus
+	// started closes once the FIRST start attempt has settled
+	// (process running, or the attempt failed and the loop is
+	// backing off). StartProcess waits on it so the API — and the
+	// dashboard reload right after it — sees the real state
+	// instead of the initial "idle" (issue #6 follow-up).
+	started   chan struct{}
+	startOnce sync.Once
+}
+
+// signalStarted marks the first start attempt as settled. Safe to
+// call from every outcome of the first supervise iteration; the
+// Once makes later iterations (restarts after a crash) no-ops.
+func (mp *managedProc) signalStarted() {
+	mp.startOnce.Do(func() { close(mp.started) })
 }
 
 // Start attaches the supervisor to the panel's run context and
@@ -167,6 +181,7 @@ func (s *Supervisor) StartProcess(projectName, procName string) error {
 		def:     def,
 		cancel:  cancel,
 		done:    make(chan struct{}),
+		started: make(chan struct{}),
 		// StateRunning is only set once the process actually started
 		// (setHandle) — before that the process is starting/idle.
 		status: ProcessStatus{Project: projectName, Name: procName, Kind: def.Kind, Command: def.Command, Autostart: def.Autostart, State: StateIdle, LastExit: -1},
@@ -175,6 +190,15 @@ func (s *Supervisor) StartProcess(projectName, procName string) error {
 	s.mu.Unlock()
 
 	go s.supervise(ctx, reg, p, mp)
+	// Wait until the first start attempt has settled, so the
+	// caller sees the real state instead of the initial "idle".
+	// The timeout keeps a hung starter from hanging the API call;
+	// on timeout the loop keeps running in the background and the
+	// status catches up on the next read.
+	select {
+	case <-mp.started:
+	case <-time.After(5 * time.Second):
+	}
 	return nil
 }
 
@@ -189,6 +213,7 @@ func (s *Supervisor) supervise(ctx context.Context, reg Registry, p Project, mp 
 		var startedAt time.Time
 		if err != nil {
 			code = -1
+			mp.signalStarted()
 			if s.Log != nil {
 				s.Log.Error("supervisor cannot build command", "project", mp.project, "process", mp.def.Name, "err", err)
 			}
@@ -196,12 +221,14 @@ func (s *Supervisor) supervise(ctx context.Context, reg Registry, p Project, mp 
 			handle, serr := s.Starter.Start(spec)
 			if serr != nil {
 				code = -1
+				mp.signalStarted()
 				if s.Log != nil {
 					s.Log.Error("supervisor start failed", "project", mp.project, "process", mp.def.Name, "err", serr)
 				}
 			} else {
 				startedAt = s.now()
 				s.setHandle(mp, handle, startedAt)
+				mp.signalStarted()
 				code = handle.Wait()
 				s.clearHandle(mp, code)
 			}
