@@ -149,10 +149,17 @@ func (s *Supervisor) StartProcess(projectName, procName string) error {
 	}
 	if mp, exists := s.procs[key]; exists {
 		st := mp.status.State
-		s.mu.Unlock()
 		if st == StateRunning || st == StateBackoff {
+			s.mu.Unlock()
 			return fmt.Errorf("process %q of project %q is already %s", procName, projectName, st)
 		}
+		// Any other state (stopped, exited, failed, idle) falls
+		// through to a fresh managedProc below — the mutex stays
+		// LOCKED until the single Unlock after s.procs[key] = mp.
+		// Unlocking here AND there double-unlocks: Go's Mutex
+		// treats that as a fatal error and kills the whole panel
+		// process (issue #6: stop then start crashed the panel
+		// with "sync: unlock of unlocked mutex").
 	}
 	ctx, cancel := context.WithCancel(s.root)
 	mp := &managedProc{

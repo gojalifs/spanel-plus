@@ -165,6 +165,46 @@ func TestSupervisorCleanExitAndStop(t *testing.T) {
 	}
 }
 
+// Regression test for issue #6: stopping a process and starting
+// it again crashed the whole panel with "fatal error: sync:
+// unlock of unlocked mutex". StartProcess unlocked the mutex
+// inside the "already exists" check AND again after replacing the
+// map entry, so a restart (stopped state falls through both
+// unlocks) was a guaranteed fatal error — unrecoverable, and
+// invisible in the panel log when running as a service (a fatal
+// error goes to stderr, which the SCM discards).
+func TestSupervisorStopThenStart(t *testing.T) {
+	starter := &fakeStarter{block: true}
+	sup := supervisorRig(t, starter, &fakeOneShot{}, SupervisorConfig{MaxAttempts: 3})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := sup.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitStatus(t, sup, StateRunning)
+	if err := sup.StopProcess("web-app", "queue"); err != nil {
+		t.Fatalf("StopProcess: %v", err)
+	}
+	waitStatus(t, sup, StateStopped)
+	// The restart must not crash the process (and must actually
+	// start a second instance).
+	if err := sup.StartProcess("web-app", "queue"); err != nil {
+		t.Fatalf("StartProcess after stop: %v", err)
+	}
+	waitStatus(t, sup, StateRunning)
+	if starter.count() != 2 {
+		t.Errorf("starts = %d, want 2 (autostart + restart)", starter.count())
+	}
+	// A second restart in a row exercises the same path again.
+	if err := sup.RestartProcess("web-app", "queue"); err != nil {
+		t.Fatalf("RestartProcess: %v", err)
+	}
+	waitStatus(t, sup, StateRunning)
+	if starter.count() != 3 {
+		t.Errorf("starts = %d, want 3", starter.count())
+	}
+}
+
 func TestSchedulerTickAndRunOnce(t *testing.T) {
 	oneShot := &fakeOneShot{}
 	sup := supervisorRig(t, &fakeStarter{}, oneShot, SupervisorConfig{})
